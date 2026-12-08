@@ -6,7 +6,7 @@ Jobs:
   - Daily stats report to admins
 """
 import asyncio
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timezone
 from typing import Any
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
@@ -39,13 +39,14 @@ class SchedulerService:
     def set_discovery_service(self, service: Any) -> None:
         self._discovery_service = service
         if self._scheduler.running:
-            job = self._scheduler.get_job("scan_group_member_bios")
-            if job is not None:
-                self._scheduler.modify_job(
-                    job.id,
-                    next_run_time=datetime.now(timezone.utc),
-                )
-                logger.info("Scheduled initial member-bio scan after discovery became ready")
+            for job_id, log_message in (
+                ("retry_pending_links", "Scheduled immediate pending-link recovery after discovery became ready"),
+                ("scan_group_member_bios", "Scheduled initial member-bio scan after discovery became ready"),
+            ):
+                job = self._scheduler.get_job(job_id)
+                if job is not None:
+                    self._scheduler.modify_job(job.id, next_run_time=datetime.now(timezone.utc))
+                    logger.info(log_message)
 
     def start(self) -> None:
         self._scheduler.add_job(
@@ -90,14 +91,16 @@ class SchedulerService:
         )
 
         # Revalidate links left pending after transient network/FloodWait errors.
+        # Run immediately after discovery becomes available, then every 3 minutes.
         self._scheduler.add_job(
             self._retry_pending_links,
-            IntervalTrigger(minutes=15),
+            IntervalTrigger(minutes=3),
             id="retry_pending_links",
             replace_existing=True,
             misfire_grace_time=300,
             max_instances=1,
             coalesce=True,
+            next_run_time=datetime.now(timezone.utc),
         )
 
         self._scheduler.add_job(
@@ -176,10 +179,7 @@ class SchedulerService:
             from app.services.join_queue_service import JoinQueueService
             jq = JoinQueueService.get_instance()
             await jq._reload_pending_from_db()
-            logger.debug(
-                "Periodic pending-reload complete — queue_size=%d",
-                jq.queue_size(),
-            )
+            logger.debug("Periodic pending-reload complete — queue_size=%d", jq.queue_size())
         except Exception as exc:
             logger.warning("Periodic pending-reload failed: %s", exc)
 
@@ -189,7 +189,7 @@ class SchedulerService:
             logger.debug("Skipping pending-link recovery: discovery service is not ready")
             return
         try:
-            await self._discovery_service.retry_pending_links(limit=10, delay_seconds=3.0)
+            await self._discovery_service.retry_pending_links(limit=25, delay_seconds=2.0)
         except Exception as exc:
             logger.warning("Scheduled pending-link recovery failed: %s", exc, exc_info=True)
 
@@ -201,10 +201,7 @@ class SchedulerService:
             if not tg.is_running():
                 return
             new_count, total = await tg.sync_dialogs_to_db()
-            logger.info(
-                "Auto dialog sync complete: %d total live groups, %d newly added",
-                total, new_count,
-            )
+            logger.info("Auto dialog sync complete: %d total live groups, %d newly added", total, new_count)
         except Exception as exc:
             logger.warning("Auto dialog sync failed: %s", exc)
 
