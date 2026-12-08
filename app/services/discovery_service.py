@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+import re
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -18,6 +19,7 @@ from app.utils.logger import get_logger
 from app.utils.validators import LinkValidator
 
 logger = get_logger(__name__)
+_PRIVATE_INVITE_RE = re.compile(r"t\.me/(?:joinchat/|\+)([a-zA-Z0-9_-]+)", re.I)
 
 
 def _placeholder_group_id(link: str) -> int:
@@ -29,6 +31,7 @@ def _placeholder_group_id(link: str) -> int:
 class DiscoveryService:
     def __init__(self, tg_service: Any) -> None:
         self._tg = tg_service
+        self._link_validation_lock = asyncio.Lock()
 
     async def process_message(self, event: Any) -> None:
         try:
@@ -286,79 +289,149 @@ class DiscoveryService:
 
         await self._validate_and_enqueue(link)
 
-    async def _validate_and_enqueue(self, link: str) -> None:
-        entity = await self._tg.resolve_entity(link)
+    async def retry_pending_links(self, limit: int = 10, delay_seconds: float = 3.0) -> None:
+        """Revalidate oldest pending links in a bounded, deliberately slow batch."""
+        if not self._tg.is_running():
+            logger.info("Skipping pending-link recovery: Telegram user client is offline")
+            return
+        async with AsyncSessionLocal() as session:
+            repo = DiscoveredLinkRepository(session)
+            pending = await repo.get_pending(limit=limit)
+            links = [record.link for record in pending]
 
+        if not links:
+            logger.debug("Pending-link recovery: no pending links")
+            return
+
+        logger.info("Pending-link recovery starting: %d link(s)", len(links))
+        processed = 0
+        for link in links:
+            await self._validate_and_enqueue(link)
+            processed += 1
+            if delay_seconds > 0 and processed < len(links):
+                await asyncio.sleep(delay_seconds)
+        logger.info("Pending-link recovery finished: checked %d link(s)", processed)
+
+    async def _resolve_link_entity(self, link: str) -> Any | None:
+        """Resolve directly so Telethon FloodWait exceptions remain observable."""
+        private_invite = _PRIVATE_INVITE_RE.search(link)
+        if private_invite:
+            from telethon.tl.functions.messages import CheckChatInviteRequest
+            return await self._tg.client(CheckChatInviteRequest(private_invite.group(1)))
+        return await self._tg.client.get_entity(link)
+
+    async def _mark_validation_retry(self, link: str, reason: str) -> None:
+        """Leave transient validation failures pending and record their cause."""
         async with AsyncSessionLocal() as session:
             link_repo = DiscoveredLinkRepository(session)
-            group_repo = GroupRepository(session)
             log_repo = LogRepository(session)
-
             record = await link_repo.get_by_link(link)
-            if not record:
+            if record is None or record.status != LinkStatus.PENDING:
                 return
-
-            if entity is None:
-                record.status = LinkStatus.REJECTED
-                record.notes = "Could not resolve entity"
-                await log_repo.add(
-                    action="link_validation_failed", result="error",
-                    target=link, details="entity not found",
-                )
-                await session.commit()
-                return
-
-            is_group = await self._tg.is_group(entity)
-            if not is_group:
-                record.status = LinkStatus.REJECTED
-                record.notes = "Not a group (channel or other type)"
-                await log_repo.add(action="link_classified_channel", result="skipped", target=link)
-                await session.commit()
-                logger.info("Link %s is a channel — skipping", link)
-                return
-
-            # get_entity_info handles ChatInvite / ChatInviteAlready / regular entities
-            group_id, title, username, members_count = await self._tg.get_entity_info(entity)
-
-            # For private invite links not yet joined, group_id is None —
-            # use a placeholder so we can track the record.
-            if group_id is None:
-                group_id = _placeholder_group_id(link)
-
-            # Check for duplicate by real group_id
-            existing = await group_repo.get_by_group_id(group_id)
-            if existing is not None:
-                record.status = LinkStatus.REJECTED
-                record.notes = f"Duplicate group_id={group_id}"
-                await session.commit()
-                logger.debug("Duplicate group %d — skipping", group_id)
-                return
-
-            # Also check by invite link to avoid re-queuing the same private link
-            existing_by_link = await group_repo.get_by_invite_link(link)
-            if existing_by_link is not None:
-                record.status = LinkStatus.REJECTED
-                record.notes = "Duplicate invite_link"
-                await session.commit()
-                logger.debug("Duplicate invite_link %s — skipping", link)
-                return
-
-            await group_repo.upsert(
-                group_id=group_id,
-                title=title,
-                username=username.lower() if username else None,
-                invite_link=link,
-                members_count=members_count,
-                status=GroupStatus.PENDING,
-            )
-            record.status = LinkStatus.APPROVED
+            record.notes = reason[:1000]
             await log_repo.add(
-                action="group_registered", result="success", target=link,
-                details=f"group_id={group_id} title={title!r}",
+                action="link_validation_retry",
+                result="retry",
+                target=link,
+                details=reason[:1000],
             )
             await session.commit()
-            logger.info("Registered group %d (%s) — enqueueing for join", group_id, title)
 
-        from app.services.join_queue_service import JoinQueueService
-        jq = JoinQueueService.get_instance()
-        await jq.enqueue(group_id=group_id, link=link, title=title)
+    async def _validate_and_enqueue(self, link: str) -> None:
+        # The periodic recovery job and live message handler may see the same link.
+        async with self._link_validation_lock:
+            try:
+                entity = await self._resolve_link_entity(link)
+                if entity is not None:
+                    is_group = await self._tg.is_group(entity)
+                    info = await self._tg.get_entity_info(entity) if is_group else None
+                else:
+                    is_group = False
+                    info = None
+            except FloodWaitError as exc:
+                reason = f"FloodWaitError: Telegram requested {exc.seconds}s before retry"
+                logger.warning("FloodWait validating discovered link %s: %ds; leaving pending", link, exc.seconds)
+                try:
+                    await self._mark_validation_retry(link, reason)
+                except Exception:
+                    logger.exception("Could not persist FloodWait retry note for %s", link)
+                return
+            except Exception as exc:
+                reason = f"Transient validation error ({type(exc).__name__}): {exc}"
+                logger.warning("Could not validate discovered link %s; leaving pending: %s", link, exc)
+                try:
+                    await self._mark_validation_retry(link, reason)
+                except Exception:
+                    logger.exception("Could not persist validation retry note for %s", link)
+                return
+
+            async with AsyncSessionLocal() as session:
+                link_repo = DiscoveredLinkRepository(session)
+                group_repo = GroupRepository(session)
+                log_repo = LogRepository(session)
+
+                record = await link_repo.get_by_link(link)
+                if not record or record.status != LinkStatus.PENDING:
+                    return
+
+                if entity is None:
+                    record.status = LinkStatus.REJECTED
+                    record.notes = "Could not resolve entity"
+                    await log_repo.add(
+                        action="link_validation_failed", result="error",
+                        target=link, details="entity not found",
+                    )
+                    await session.commit()
+                    return
+
+                if not is_group:
+                    record.status = LinkStatus.REJECTED
+                    record.notes = "Not a group (channel or other type)"
+                    await log_repo.add(action="link_classified_channel", result="skipped", target=link)
+                    await session.commit()
+                    logger.info("Link %s is a channel — skipping", link)
+                    return
+
+                assert info is not None
+                group_id, title, username, members_count = info
+                # For private invite links not yet joined, group_id is None —
+                # use a placeholder so we can track the record.
+                if group_id is None:
+                    group_id = _placeholder_group_id(link)
+
+                existing = await group_repo.get_by_group_id(group_id)
+                if existing is not None:
+                    record.status = LinkStatus.REJECTED
+                    record.notes = f"Duplicate group_id={group_id}"
+                    await session.commit()
+                    logger.debug("Duplicate group %d — skipping", group_id)
+                    return
+
+                existing_by_link = await group_repo.get_by_invite_link(link)
+                if existing_by_link is not None:
+                    record.status = LinkStatus.REJECTED
+                    record.notes = "Duplicate invite_link"
+                    await session.commit()
+                    logger.debug("Duplicate invite_link %s — skipping", link)
+                    return
+
+                await group_repo.upsert(
+                    group_id=group_id,
+                    title=title,
+                    username=username.lower() if username else None,
+                    invite_link=link,
+                    members_count=members_count,
+                    status=GroupStatus.PENDING,
+                )
+                record.status = LinkStatus.APPROVED
+                record.notes = None
+                await log_repo.add(
+                    action="group_registered", result="success", target=link,
+                    details=f"group_id={group_id} title={title!r}",
+                )
+                await session.commit()
+                logger.info("Registered group %d (%s) — enqueueing for join", group_id, title)
+
+            from app.services.join_queue_service import JoinQueueService
+            jq = JoinQueueService.get_instance()
+            await jq.enqueue(group_id=group_id, link=link, title=title)

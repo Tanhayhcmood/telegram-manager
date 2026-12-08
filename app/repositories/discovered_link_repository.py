@@ -19,11 +19,12 @@ class DiscoveredLinkRepository(BaseRepository[DiscoveredLink]):
         return await self.get_by_link(link) is not None
 
     async def get_pending(self, limit: int = 50) -> list[DiscoveredLink]:
+        """Return the oldest pending links first for bounded recovery scans."""
         result = await self._session.execute(
             select(DiscoveredLink)
             .where(DiscoveredLink.status == LinkStatus.PENDING)
-            .order_by(DiscoveredLink.discovered_at.asc())
-            .limit(limit)
+            .order_by(DiscoveredLink.discovered_at.asc(), DiscoveredLink.id.asc())
+            .limit(max(1, limit))
         )
         return list(result.scalars().all())
 

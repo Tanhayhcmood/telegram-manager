@@ -48,7 +48,6 @@ class SchedulerService:
                 logger.info("Scheduled initial member-bio scan after discovery became ready")
 
     def start(self) -> None:
-        # Daily backup
         self._scheduler.add_job(
             self._daily_backup,
             CronTrigger(hour=settings.BACKUP_DAILY_HOUR, minute=0),
@@ -57,7 +56,6 @@ class SchedulerService:
             misfire_grace_time=3600,
         )
 
-        # Auto-retry failed joins
         if settings.RETRY_FAILED_JOINS:
             self._scheduler.add_job(
                 self._retry_failed_joins,
@@ -67,7 +65,6 @@ class SchedulerService:
                 misfire_grace_time=600,
             )
 
-        # Daily stats at 08:00 UTC
         self._scheduler.add_job(
             self._daily_stats_report,
             CronTrigger(hour=8, minute=0),
@@ -76,9 +73,6 @@ class SchedulerService:
             misfire_grace_time=3600,
         )
 
-        # Auto-sync live Telethon dialogs into the DB every 3 hours, so groups
-        # the account was kicked/banned from (or newly joined via other means)
-        # don't sit stale as JOINED and keep wasting broadcast attempts.
         self._scheduler.add_job(
             self._auto_sync_dialogs,
             IntervalTrigger(hours=3),
@@ -87,11 +81,6 @@ class SchedulerService:
             misfire_grace_time=600,
         )
 
-        # Reload missed PENDING/APPROVED groups every 9 minutes.
-        # The join queue processes one group per ~9 min naturally, but if a group
-        # was added to the DB while the queue was draining (e.g. during discovery),
-        # or if the bot restarted and missed some groups, this periodic scan
-        # picks them up without requiring a manual restart.
         self._scheduler.add_job(
             self._reload_pending_groups,
             IntervalTrigger(minutes=9),
@@ -100,7 +89,17 @@ class SchedulerService:
             misfire_grace_time=60,
         )
 
-        # Slowly scan passive members' bios; the service enforces per-run limits and pacing.
+        # Revalidate links left pending after transient network/FloodWait errors.
+        self._scheduler.add_job(
+            self._retry_pending_links,
+            IntervalTrigger(minutes=15),
+            id="retry_pending_links",
+            replace_existing=True,
+            misfire_grace_time=300,
+            max_instances=1,
+            coalesce=True,
+        )
+
         self._scheduler.add_job(
             self._scan_group_member_bios,
             IntervalTrigger(hours=max(1, settings.BIO_SCAN_INTERVAL_HOURS)),
@@ -172,12 +171,7 @@ class SchedulerService:
             logger.error("Auto-retry failed: %s", exc, exc_info=True)
 
     async def _reload_pending_groups(self) -> None:
-        """Every 9 minutes: make sure all PENDING/APPROVED groups are in the join queue.
-
-        Handles cases where a group was added to the DB while the queue was
-        draining, or where the bot restarted between discovery and queueing.
-        This is a no-op when all groups are already queued (duplicates skipped).
-        """
+        """Ensure pending/approved groups are present in the join queue."""
         try:
             from app.services.join_queue_service import JoinQueueService
             jq = JoinQueueService.get_instance()
@@ -189,11 +183,18 @@ class SchedulerService:
         except Exception as exc:
             logger.warning("Periodic pending-reload failed: %s", exc)
 
+    async def _retry_pending_links(self) -> None:
+        """Retry a small, paced batch of links awaiting Telegram validation."""
+        if self._discovery_service is None:
+            logger.debug("Skipping pending-link recovery: discovery service is not ready")
+            return
+        try:
+            await self._discovery_service.retry_pending_links(limit=10, delay_seconds=3.0)
+        except Exception as exc:
+            logger.warning("Scheduled pending-link recovery failed: %s", exc, exc_info=True)
+
     async def _auto_sync_dialogs(self) -> None:
-        """Periodically re-sync live Telethon dialogs into the DB, marking any
-        group the account is no longer a member of as LEFT. Runs alongside the
-        per-broadcast LEFT-marking in BroadcastQueueService as a safety net
-        (e.g. for accounts kicked while no broadcast is running)."""
+        """Periodically re-sync live dialogs and mark stale joined groups as left."""
         try:
             from app.services.telegram_service import TelegramUserService
             tg = TelegramUserService.get_instance()
