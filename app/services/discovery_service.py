@@ -277,17 +277,50 @@ class DiscoveryService:
             logger.debug("Could not track user: %s", exc)
 
     async def _register_link(self, link: str, source: str) -> None:
-        async with AsyncSessionLocal() as session:
-            link_repo = DiscoveredLinkRepository(session)
-            log_repo = LogRepository(session)
-            record, created = await link_repo.register(link, source)
-            if not created:
-                return
-            logger.info("Discovered new link: %s from %s", link, source)
-            await log_repo.add(action="link_discovered", result="success", target=link, details=f"source={source}")
-            await session.commit()
+        """Persist discovery independently of logging/Telegram validation."""
+        created = False
+        should_validate = False
+        # A short retry handles brief DNS/database failovers without silently
+        # dropping the discovered link. Each attempt uses a fresh transaction.
+        for attempt, pause in enumerate((0.0, 1.0, 3.0), start=1):
+            if pause:
+                await asyncio.sleep(pause)
+            try:
+                async with AsyncSessionLocal() as session:
+                    link_repo = DiscoveredLinkRepository(session)
+                    record, created = await link_repo.register(link, source)
+                    should_validate = record.status == LinkStatus.PENDING
+                    await session.commit()
+                break
+            except Exception:
+                logger.exception(
+                    "Could not persist discovered link (%d/3): %s",
+                    attempt, link,
+                )
+                if attempt == 3:
+                    return
 
-        await self._validate_and_enqueue(link)
+        if created:
+            logger.info("Discovered new link: %s from %s", link, source)
+            # Logging must never share the transaction that makes discovery
+            # durable. Log.target is VARCHAR(512), while links can be 1024 chars.
+            try:
+                async with AsyncSessionLocal() as session:
+                    log_repo = LogRepository(session)
+                    await log_repo.add(
+                        action="link_discovered",
+                        result="success",
+                        target=link[:512],
+                        details=f"source={source}",
+                    )
+                    await session.commit()
+            except Exception:
+                logger.exception("Could not write discovery log for %s", link)
+
+        # A previously persisted PENDING row may have been left behind by a
+        # restart or Telegram rate limit; seeing it again should trigger validation.
+        if should_validate:
+            await self._validate_and_enqueue(link)
 
     async def retry_pending_links(self, limit: int = 10, delay_seconds: float = 3.0) -> None:
         """Revalidate oldest pending links in a bounded, deliberately slow batch."""
@@ -332,7 +365,7 @@ class DiscoveryService:
             await log_repo.add(
                 action="link_validation_retry",
                 result="retry",
-                target=link,
+                target=link[:512],
                 details=reason[:1000],
             )
             await session.commit()
@@ -379,7 +412,7 @@ class DiscoveryService:
                     record.notes = "Could not resolve entity"
                     await log_repo.add(
                         action="link_validation_failed", result="error",
-                        target=link, details="entity not found",
+                        target=link[:512], details="entity not found",
                     )
                     await session.commit()
                     return
@@ -387,15 +420,13 @@ class DiscoveryService:
                 if not is_group:
                     record.status = LinkStatus.REJECTED
                     record.notes = "Not a group (channel or other type)"
-                    await log_repo.add(action="link_classified_channel", result="skipped", target=link)
+                    await log_repo.add(action="link_classified_channel", result="skipped", target=link[:512])
                     await session.commit()
                     logger.info("Link %s is a channel — skipping", link)
                     return
 
                 assert info is not None
                 group_id, title, username, members_count = info
-                # For private invite links not yet joined, group_id is None —
-                # use a placeholder so we can track the record.
                 if group_id is None:
                     group_id = _placeholder_group_id(link)
 
@@ -426,7 +457,7 @@ class DiscoveryService:
                 record.status = LinkStatus.APPROVED
                 record.notes = None
                 await log_repo.add(
-                    action="group_registered", result="success", target=link,
+                    action="group_registered", result="success", target=link[:512],
                     details=f"group_id={group_id} title={title!r}",
                 )
                 await session.commit()
